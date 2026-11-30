@@ -1,0 +1,141 @@
+// copyiest browser editor. Classic script: works as <script src="/copyiest/client.js"> or `import 'copyiest/client'`.
+// Turn on with ?copyiest in the URL (remembered), or call window.copyiest.start().
+(() => {
+  if (typeof window === 'undefined' || window.copyiest) return;
+  const src = document.currentScript && document.currentScript.src;
+  const base = window.COPYIEST_ENDPOINT || (src ? src.replace(/\/client\.js(\?.*)?$/, '') : '/copyiest');
+  const SKIP = 'script,style,noscript,textarea,input,select,option,svg,code,pre,iframe,[data-copyiest-ignore]';
+  const norm = (s) => s.replace(/\s+/g, ' ').trim();
+  const store = {
+    get: (k) => { try { return localStorage.getItem('copyiest:' + k); } catch { return null; } },
+    set: (k, v) => { try { v == null ? localStorage.removeItem('copyiest:' + k) : localStorage.setItem('copyiest:' + k, v); } catch {} },
+  };
+  const originals = new Map(); // element → text before editing
+  let editing = false;
+  let host, ui, style;
+
+  const changes = () => [...originals]
+    .filter(([el, from]) => el.isConnected && norm(el.textContent) !== norm(from))
+    .map(([el, from]) => ({ el, from: norm(from), to: norm(el.textContent) }));
+
+  // ponytail: only leaf elements (no child elements) are editable; text mixed with <a>/<b> needs a dev.
+  const candidates = () => [...document.body.querySelectorAll('*')].filter((el) =>
+    !el.children.length && norm(el.textContent) && !el.closest(SKIP) && !host.contains(el) && el.getClientRects().length);
+
+  function setEditing(on) {
+    editing = on;
+    style.disabled = !on;
+    const els = on ? candidates() : document.querySelectorAll('[data-copyiest]');
+    for (const el of els) {
+      if (!on) { el.removeAttribute('contenteditable'); el.removeAttribute('data-copyiest'); continue; }
+      if (!originals.has(el)) originals.set(el, el.textContent);
+      el.setAttribute('data-copyiest', '');
+      try { el.contentEditable = 'plaintext-only'; } catch { el.contentEditable = 'true'; }
+    }
+    render();
+  }
+
+  function render(msg) {
+    const n = changes().length;
+    ui.querySelector('#toggle').textContent = editing ? 'Done editing' : '✎ Edit copy';
+    ui.querySelector('#publish').hidden = !n;
+    ui.querySelector('#name').hidden = !n;
+    ui.querySelector('#publish').textContent = `Publish ${n} change${n === 1 ? '' : 's'}`;
+    if (msg !== undefined) ui.querySelector('#msg').replaceChildren(...[].concat(msg).filter(Boolean));
+  }
+
+  async function publish() {
+    const list = changes();
+    const btn = ui.querySelector('#publish');
+    const author = ui.querySelector('#name').value.trim();
+    store.set('name', author || null);
+    btn.disabled = true;
+    render('Opening a pull request…');
+    try {
+      const res = await fetch(base + '/publish', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ author, edits: list.map(({ from, to }) => ({ from, to })) }),
+      });
+      const data = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+      if (!res.ok) {
+        const lines = (data.details || []).map((d) => `• “${d.from}”: ${d.error}`);
+        return render([data.error || `HTTP ${res.status}`, ...lines].join('\n'));
+      }
+      for (const { el, to } of list) { originals.set(el, to); el.removeAttribute('data-copyiest-changed'); }
+      const a = Object.assign(document.createElement('a'), { href: data.url, target: '_blank', rel: 'noopener', textContent: `PR #${data.number}` });
+      const state = data.merged === true ? ' merged ✓' : data.merged === 'auto' ? ' opened, merges itself when checks pass' : ' opened, waiting for review';
+      render([a, state]);
+    } catch (e) {
+      render('Network error: ' + e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // While editing, clicks/keys on editable text must not trigger the app (links, buttons, hotkeys).
+  const editable = (e) => editing && e.target instanceof Element && e.target.closest('[data-copyiest]');
+  function onClick(e) { if (editable(e)) { e.preventDefault(); e.stopPropagation(); } }
+  function onKey(e) {
+    const el = editable(e);
+    if (!el) return;
+    e.stopPropagation();
+    if (e.key === ' ') e.preventDefault(); // buttons/links eat Space as "press"; type it ourselves
+    if (e.type !== 'keydown') return;
+    if (e.key === ' ') document.execCommand('insertText', false, ' ');
+    if (e.key === 'Enter') { e.preventDefault(); el.blur(); }
+    // Escape: write into the existing text node so React/Vue keep their reference to it.
+    if (e.key === 'Escape') { el.firstChild?.nodeType === 3 ? (el.firstChild.data = originals.get(el)) : (el.textContent = originals.get(el)); el.removeAttribute('data-copyiest-changed'); el.blur(); render(); }
+  }
+  function onInput(e) {
+    const el = editable(e);
+    if (!el) return;
+    el.toggleAttribute('data-copyiest-changed', norm(el.textContent) !== norm(originals.get(el)));
+    render();
+  }
+
+  function start() {
+    if (host) return;
+    store.set('on', '1');
+    style = document.head.appendChild(document.createElement('style'));
+    style.textContent = `[data-copyiest]{outline:1px dashed #8b5cf6;outline-offset:2px;cursor:text}
+[data-copyiest]:focus{outline:2px solid #8b5cf6}[data-copyiest-changed]{outline:2px solid #f59e0b!important;background:#fef3c7;color:#111}`;
+    style.disabled = true;
+    host = document.body.appendChild(document.createElement('div'));
+    host.setAttribute('data-copyiest-ignore', '');
+    ui = host.attachShadow({ mode: 'open' });
+    ui.innerHTML = `<style>
+.bar{position:fixed;right:16px;bottom:16px;z-index:2147483647;display:flex;flex-wrap:wrap;gap:6px;align-items:center;max-width:min(420px,calc(100vw - 32px));
+padding:8px;border-radius:12px;background:#18181b;color:#fafafa;font:13px/1.4 system-ui,sans-serif;box-shadow:0 8px 30px #0005}
+button,input{font:inherit;border-radius:8px;border:0;padding:6px 10px}button{cursor:pointer;background:#8b5cf6;color:#fff}
+#close{background:transparent;color:#a1a1aa;padding:6px}input{background:#27272a;color:#fafafa;width:110px}
+#msg{flex-basis:100%;white-space:pre-wrap}#msg:empty{display:none}a{color:#c4b5fd}[hidden]{display:none}</style>
+<div class="bar"><button id="toggle"></button><input id="name" placeholder="Your name" hidden><button id="publish" hidden></button>
+<button id="close" title="Turn off copyiest" aria-label="Turn off copyiest">×</button><div id="msg" role="status"></div></div>`;
+    ui.querySelector('#name').value = store.get('name') || '';
+    ui.querySelector('#toggle').onclick = () => setEditing(!editing);
+    ui.querySelector('#publish').onclick = publish;
+    ui.querySelector('#close').onclick = stop;
+    window.addEventListener('click', onClick, true);
+    for (const t of ['keydown', 'keyup', 'keypress']) window.addEventListener(t, onKey, true);
+    document.addEventListener('input', onInput, true);
+    render('');
+  }
+
+  function stop() {
+    if (!host) return;
+    setEditing(false);
+    store.set('on', null);
+    window.removeEventListener('click', onClick, true);
+    for (const t of ['keydown', 'keyup', 'keypress']) window.removeEventListener(t, onKey, true);
+    document.removeEventListener('input', onInput, true);
+    host.remove();
+    style.remove();
+    host = ui = style = null;
+  }
+
+  window.copyiest = { start, stop, changes: () => changes().map(({ from, to }) => ({ from, to })) };
+  const boot = () => { if (/[?&#]copyiest\b/.test(location.search + location.hash) || store.get('on')) start(); };
+  document.readyState === 'loading' ? document.addEventListener('DOMContentLoaded', boot) : boot();
+})();

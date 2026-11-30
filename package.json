@@ -1,0 +1,18 @@
+{
+  "name": "copyiest",
+  "version": "0.1.0",
+  "description": "Let copywriters edit text on your live web app. Every edit becomes a GitHub pull request that merges itself. No dev in the loop.",
+  "type": "module",
+  "exports": {
+    ".": { "types": "./index.d.ts", "default": "./src/index.js" },
+    "./client": "./src/client.js"
+  },
+  "types": "./index.d.ts",
+  "files": ["src", "index.d.ts"],
+  "engines": { "node": ">=18" },
+  "scripts": { "test": "node --test" },
+  "keywords": ["copy", "copywriting", "cms", "github", "pull-request", "inline-editing", "content", "i18n"],
+  "repository": { "type": "git", "url": "git+https://github.com/lubabs770/copyiest.git" },
+  "homepage": "https://github.com/lubabs770/copyiest#readme",
+  "license": "MIT"
+}
