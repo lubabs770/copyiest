@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { gzipSync } from 'node:zlib';
-import { applyEdits, copyiestFetch, untar } from '../src/index.js';
+import { applyEdits, copyiestFetch, resolveOptions, untar } from '../src/index.js';
 
 // Build a tiny ustar archive the way GitHub's tarball endpoint lays it out.
 function tar(files) {
@@ -105,4 +105,21 @@ test('fetch handler: client script, auth, CSRF guard, and the full GitHub flow',
   const pr = calls.find(([, p]) => p === '/repos/o/r/pulls')[2];
   assert.match(pr.body, /Requested by \*\*Ana script\*\*/);
   assert.ok(calls.some(([m, p]) => m === 'DELETE' && p.startsWith('/repos/o/r/git/refs/heads/copyiest/')));
+});
+
+test('zero-config: env defaults and the COPYIEST_SECRET key check', async () => {
+  const secret = 'k'.repeat(20);
+  const env = { VERCEL_GIT_REPO_OWNER: 'o', VERCEL_GIT_REPO_SLUG: 'r', COPYIEST_GITHUB_TOKEN: 't', COPYIEST_SECRET: secret };
+  const cfg = resolveOptions({}, env);
+  assert.equal(cfg.repo, 'o/r');
+  assert.equal(cfg.authorize(new Request('http://x', { headers: { 'x-copyiest-key': secret } })), true);
+  assert.equal(cfg.authorize({ headers: { 'x-copyiest-key': secret.slice(1) + 'x' } }), false);
+  assert.throws(() => resolveOptions({}, {}), /missing repo .*token .*authorize/);
+  assert.throws(() => resolveOptions({}, { ...env, COPYIEST_SECRET: 'short' }), /16 characters/);
+  // Workers-style env as the 2nd argument; misconfig is a readable 500, not a crash
+  const handler = copyiestFetch();
+  assert.equal((await handler(new Request('http://app/copyiest/client.js'), env)).status, 200);
+  const bad = await handler(new Request('http://app/copyiest/client.js'), {});
+  assert.equal(bad.status, 500);
+  assert.match((await bad.json()).error, /missing repo/);
 });

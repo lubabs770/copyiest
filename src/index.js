@@ -1,8 +1,9 @@
 // copyiest — edit copy on the live site, get a GitHub PR (and a merge) out of it.
-import { gunzipSync } from 'node:zlib';
-import { readFileSync } from 'node:fs';
+// Web-standard APIs only (no node: imports), so it runs on Node 18+, Bun, Deno and Cloudflare Workers.
+import { main } from './client-main.js';
 
-const CLIENT_JS = readFileSync(new URL('./client.js', import.meta.url));
+const CLIENT_JS = `(${main})();\n`;
+const utf8 = new TextDecoder();
 // Only formats whose escaping we control. Server templates (PHP, ERB, EJS, Liquid…) are left out on purpose:
 // a string there can be executable code we can't safely escape.
 const TEXT_FILE = /\.(html?|[cm]?[jt]sx?|vue|svelte|astro|mdx?|json|ya?ml|txt)$/i;
@@ -51,7 +52,7 @@ export function untar(buf) {
   while (off + 512 <= buf.length) {
     const h = buf.subarray(off, off + 512);
     if (h[0] === 0) break;
-    const str = (a, b) => h.subarray(a, b).toString('utf8').replace(/\0[\s\S]*$/, '');
+    const str = (a, b) => utf8.decode(h.subarray(a, b)).replace(/\0[\s\S]*$/, '');
     const size = parseInt(str(124, 136).trim(), 8) || 0;
     const type = str(156, 157);
     const prefix = str(345, 500);
@@ -59,11 +60,11 @@ export function untar(buf) {
     const data = buf.subarray(off + 512, off + 512 + size);
     off += 512 + Math.ceil(size / 512) * 512;
     if (type === 'x') {
-      longName = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(data.toString('utf8'))?.[1] ?? null;
+      longName = /(?:^|\n)\d+ path=([^\n]*)\n/.exec(utf8.decode(data))?.[1] ?? null;
       continue;
     }
     if (type === 'L') {
-      longName = data.toString('utf8').replace(/\0[\s\S]*$/, '');
+      longName = utf8.decode(data).replace(/\0[\s\S]*$/, '');
       continue;
     }
     longName = null;
@@ -74,12 +75,15 @@ export function untar(buf) {
   return files;
 }
 
-function sourceFiles(tarball, include) {
+const gunzip = async (bytes) =>
+  new Uint8Array(await new Response(new Blob([bytes]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+
+async function sourceFiles(tarball, include) {
   const out = new Map();
-  for (const [path, { data, mode }] of untar(gunzipSync(tarball))) {
+  for (const [path, { data, mode }] of untar(await gunzip(tarball))) {
     if (!TEXT_FILE.test(path) || IGNORED.test(path) || data.length > MAX_FILE) continue;
     if (include?.length && !include.some((p) => path.startsWith(p))) continue;
-    out.set(path, { text: data.toString('utf8'), mode });
+    out.set(path, { text: utf8.decode(data), mode });
   }
   return out;
 }
@@ -190,7 +194,7 @@ async function gh(token, method, path, body) {
     if (json?.errors) throw new CopyiestError(`GitHub GraphQL: ${json.errors.map((e) => e.message).join('; ')}`, 502);
     return json;
   }
-  return Buffer.from(await res.arrayBuffer());
+  return new Uint8Array(await res.arrayBuffer());
 }
 
 const clip = (s, n = 120) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
@@ -209,7 +213,7 @@ export async function publish({ repo, token, edits, base, include, merge = 'auto
   base ??= (await api('GET', '')).default_branch;
   const refPath = base.split('/').map(encodeURIComponent).join('/');
   const { object: { sha } } = await api('GET', `/git/ref/heads/${refPath}`);
-  const files = sourceFiles(await api('GET', `/tarball/${sha}`), include);
+  const files = await sourceFiles(await api('GET', `/tarball/${sha}`), include);
   const changes = applyEdits(new Map([...files].map(([p, f]) => [p, f.text])), edits);
 
   const summary = edits.map((e) => `- ${code(e.from)} → ${code(e.to)}`).join('\n');
@@ -283,24 +287,43 @@ async function route(opts, { method, pathname, contentType, readJson, req }) {
   }
 }
 
-function check(opts) {
-  if (typeof opts?.authorize !== 'function') {
-    throw new Error('copyiest: pass `authorize(req)`: return true for whoever may edit copy');
-  }
+const header = (req, name) => (typeof req.headers.get === 'function' ? req.headers.get(name) : req.headers[name]) ?? '';
+
+function sameSecret(a, b) {
+  if (typeof a !== 'string' || a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  return diff === 0;
+}
+
+/**
+ * Options win; otherwise read env: COPYIEST_REPO (or Vercel's repo vars), COPYIEST_GITHUB_TOKEN, COPYIEST_SECRET.
+ * With a secret and no `authorize`, a request may publish when it carries `x-copyiest-key: <secret>`
+ * (the client sends it after the copywriter opens the site once with #copyiest=<secret>).
+ */
+export function resolveOptions(opts = {}, env = globalThis.process?.env ?? {}) {
+  const vercel = env.VERCEL_GIT_REPO_OWNER && env.VERCEL_GIT_REPO_SLUG && `${env.VERCEL_GIT_REPO_OWNER}/${env.VERCEL_GIT_REPO_SLUG}`;
+  const repo = opts.repo ?? env.COPYIEST_REPO ?? vercel;
+  const token = opts.token ?? env.COPYIEST_GITHUB_TOKEN;
+  const secret = opts.secret ?? env.COPYIEST_SECRET;
+  const missing = [!repo && 'repo (COPYIEST_REPO)', !token && 'token (COPYIEST_GITHUB_TOKEN)', !opts.authorize && !secret && 'authorize(req) or COPYIEST_SECRET'];
+  if (missing.some(Boolean)) throw new CopyiestError(`copyiest: missing ${missing.filter(Boolean).join(', ')}`, 500);
+  if (!opts.authorize && secret.length < 16) throw new CopyiestError('copyiest: COPYIEST_SECRET must be at least 16 characters', 500);
+  return { ...opts, repo, token, authorize: opts.authorize ?? ((req) => sameSecret(header(req, 'x-copyiest-key'), secret)) };
 }
 
 /** Node / Express / Connect middleware: `app.use(copyiest({...}))`. */
 export function copyiest(opts) {
-  check(opts);
+  const config = resolveOptions(opts); // throws at startup when misconfigured
   return async function copyiestMiddleware(req, res, next) {
     const { pathname } = new URL(req.url, 'http://localhost');
-    const out = await route(opts, {
+    const out = await route(config, {
       method: req.method,
       pathname,
       contentType: req.headers['content-type'],
       req,
       async readJson() {
-        if (req.body && typeof req.body === 'object' && !Buffer.isBuffer(req.body)) return req.body;
+        if (req.body && typeof req.body === 'object' && !ArrayBuffer.isView(req.body)) return req.body;
         const chunks = [];
         let size = 0;
         for await (const c of req) {
@@ -321,11 +344,20 @@ export function copyiest(opts) {
   };
 }
 
-/** Fetch-API handler (Next.js route handlers, Hono, Bun, Deno, Remix): `(Request) => Response`. */
-export function copyiestFetch(opts) {
-  check(opts);
-  return async function copyiestHandler(request) {
-    const out = await route(opts, {
+/**
+ * Fetch-API handler (Next.js route handlers, Hono, Bun, Deno, Remix, Cloudflare Workers): `(Request, env?) => Response`.
+ * `env` (Workers bindings) fills in options the same way process.env does on Node.
+ */
+export function copyiestFetch(opts = {}) {
+  return async function copyiestHandler(request, env) {
+    let config;
+    try {
+      config = resolveOptions(opts, { ...globalThis.process?.env, ...(env && typeof env === 'object' ? env : {}) });
+    } catch (e) {
+      console.error('[copyiest]', e.message);
+      return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'content-type': 'application/json' } });
+    }
+    const out = await route(config, {
       method: request.method,
       pathname: new URL(request.url).pathname,
       contentType: request.headers.get('content-type'),

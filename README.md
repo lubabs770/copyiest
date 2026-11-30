@@ -25,69 +25,104 @@ No CMS, no database, no content keys, no migration. copyiest edits the text wher
 npm install copyiest
 ```
 
-Node 18+. Zero dependencies.
+Zero dependencies. Runs on Node 18+, Bun, Deno and Cloudflare Workers (web-standard APIs only).
 
-## Set up (2 minutes)
+## Set up (2 minutes, zero config)
 
-### 1. Mount the server part
+### 1. Set three env vars
+
+```sh
+COPYIEST_REPO=your-org/your-app        # optional on Vercel, read from its git vars
+COPYIEST_GITHUB_TOKEN=github_pat_...   # see "GitHub token" below
+COPYIEST_SECRET=$(openssl rand -hex 16) # the key you give your copywriters
+```
+
+### 2. Mount it (pick your stack)
 
 **Express / Connect / plain Node `http`**
 
 ```js
-import express from 'express';
 import { copyiest } from 'copyiest';
-
-const app = express();
-app.use(copyiest({
-  repo: 'your-org/your-app',
-  token: process.env.COPYIEST_GITHUB_TOKEN,
-  // Who may edit copy? Use your own session/auth here.
-  authorize: (req) => req.user?.role === 'copywriter',
-}));
+app.use(copyiest());
 ```
 
-**Next.js (App Router), Hono, Bun, Deno, Remix**: anything with `Request → Response`:
+**Hono** (Node, Bun, Deno, Cloudflare Workers)
+
+```js
+import { copyiestFetch } from 'copyiest';
+const copy = copyiestFetch();
+app.all('/copyiest/*', (c) => copy(c.req.raw, c.env)); // c.env: on Workers, env vars live in bindings
+```
+
+**Next.js (App Router)**
 
 ```js
 // app/copyiest/[...path]/route.js
 import { copyiestFetch } from 'copyiest';
-
-const handler = copyiestFetch({
-  repo: 'your-org/your-app',
-  token: process.env.COPYIEST_GITHUB_TOKEN,
-  authorize: async (request) => (await getSession(request))?.isCopywriter,
-});
+const handler = copyiestFetch();
 export { handler as GET, handler as POST };
 ```
 
-### 2. Add the editor to your pages
+**Bun / Deno / Workers without a framework**: `copyiestFetch()` is a plain `(Request, env?) => Response`.
+
+### 3. Load the editor
+
+Plain HTML or any server-rendered app:
 
 ```html
 <script src="/copyiest/client.js" defer></script>
 ```
 
-Or from a bundler: `import 'copyiest/client'`.
+**React, Vue, Svelte, any SPA** with a bundler: import it once, anywhere (it does nothing during SSR):
 
-The script does nothing until someone opens a page with `?copyiest` in the URL (remembered after that). Then a small toolbar appears: **✎ Edit copy**, click any text, type, **Publish**.
+```js
+import 'copyiest/client';
+```
 
-### 3. Make a GitHub token
+Next.js App Router: put that import in a `'use client'` component rendered by your root layout, or use `<Script src="/copyiest/client.js" />`.
+
+### 4. Hand your copywriter one link
+
+```
+https://your-app.com/#copyiest=<COPYIEST_SECRET>
+```
+
+They open it once. The key is saved in their browser and removed from the address bar (a `#hash` never reaches servers, logs or `Referer`). A toolbar appears: **✎ Edit copy**, click any text, type, **Publish**. The **×** on the toolbar turns it off and forgets the key.
+
+### Using your own login instead of a shared key
+
+```js
+copyiest({ authorize: (req) => req.user?.role === 'copywriter' });
+```
+
+With `authorize`, no secret is needed. Turn the editor on with `?copyiest` or `#copyiest`.
+
+### GitHub token
 
 Create a [fine-grained token](https://github.com/settings/personal-access-tokens/new) for the repo with:
 
 - **Contents**: read and write
 - **Pull requests**: read and write
 
-Put it in `COPYIEST_GITHUB_TOKEN` on the server. It never reaches the browser.
+It stays on the server and never reaches the browser.
 
 To get merges that wait for CI, turn on **Settings → General → Allow auto-merge** in the repo. Turn on **Automatically delete head branches** too, so merged copy branches clean themselves up.
+
+## SPAs and React
+
+- Text that renders later (route changes, lazy components, data) becomes editable as it appears.
+- **Alt-click** follows links and buttons while editing, so you can move between routes.
+- If the framework re-renders an element you edited (new route, new data), that edit is dropped instead of publishing the wrong text. Edits survive until you publish, as long as they're on screen.
+- copyiest only touches the DOM: no provider, no wrapper component, no changes to your code.
 
 ## Options
 
 | Option | Default | |
 |---|---|---|
-| `repo` | required | `"owner/name"` |
-| `token` | required | GitHub token (server only) |
-| `authorize(req)` | required | Return `true` if this request may edit copy |
+| `repo` | `COPYIEST_REPO`, or Vercel's `VERCEL_GIT_REPO_OWNER`/`_SLUG` | `"owner/name"` |
+| `token` | `COPYIEST_GITHUB_TOKEN` | GitHub token (server only) |
+| `secret` | `COPYIEST_SECRET` | Shared key (16+ chars) for the default `authorize` |
+| `authorize(req)` | key check against `secret` | Return `true` if this request may edit copy |
 | `merge` | `'auto'` | `'auto'`: merge as soon as the repo's rules allow (waits for checks/reviews if you have them, merges right away if you don't). `'direct'`: merge now. `false`: only open the PR |
 | `mergeMethod` | `'squash'` | `'squash'`, `'merge'` or `'rebase'` |
 | `base` | repo default branch | Branch to edit and PR into |
@@ -106,7 +141,7 @@ Your branch protection still applies. If `main` needs a review, the PR waits for
 
 ## Safety
 
-- `authorize` is required: there is no "open to everyone" default.
+- There is no "open to everyone" mode: copyiest refuses to start without `authorize` or a 16+ character `COPYIEST_SECRET`. The key is compared in constant time.
 - The publish endpoint only accepts `application/json`, so cross-site form posts (CSRF) are blocked by the browser's CORS preflight.
 - New text containing `` < > { } ` \ `` is rejected: copy changes can't add markup or code.
 - Straight quotes become typographic ones (`'` → `’`, `"x"` → `“x”`), so new text can never close a string literal or an HTML attribute. In `.json` the text is JSON-escaped instead, and the file is re-parsed before committing.
@@ -138,8 +173,8 @@ const pr = await publish({
 ## Try it locally
 
 ```sh
-COPYIEST_REPO=you/some-test-repo COPYIEST_GITHUB_TOKEN=... node example/server.js
-# open http://localhost:3000/?copyiest
+COPYIEST_REPO=you/fork-of-copyiest COPYIEST_GITHUB_TOKEN=... node example/server.js
+# open http://localhost:3000/#copyiest
 ```
 
 ## License
