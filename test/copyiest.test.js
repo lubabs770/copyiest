@@ -75,6 +75,8 @@ test('fetch handler: client script, auth, CSRF guard, and the full GitHub flow',
     const body = init.body && JSON.parse(init.body);
     calls.push([init.method, path, body]);
     const json = (d, status = 200) => new Response(JSON.stringify(d), { status, headers: { 'content-type': 'application/json' } });
+    if (init.headers?.authorization === 'Bearer other-account') return json({ message: 'Not Found' }, 404);
+    if (init.headers?.authorization === 'Bearer read-only') return json({ default_branch: 'main', permissions: { push: false } });
     if (path === '/repos/o/r') return json({ default_branch: 'main' });
     if (path === '/repos/o/r/git/ref/heads/main') return json({ object: { sha: 'base1' } });
     if (path === '/repos/o/r/tarball/base1') return new Response(gzipSync(tar([['src/App.jsx', '<button>Sign up</button>'], ['src/a.php', "<?php echo 'Sign up';"]])));
@@ -94,6 +96,11 @@ test('fetch handler: client script, auth, CSRF guard, and the full GitHub flow',
 
   assert.match(await (await handler(new Request('http://app/copyiest/client.js'))).text(), /window\.copyiest/);
   assert.equal((await handler(new Request('http://app/other'))).status, 404);
+  // /status checks the token against the repo, so a wrong-account token shows in the toolbar before anyone edits
+  const status = async (token) => (await copyiestFetch({ repo: 'o/r', token, authorize: () => true })(new Request('http://app/copyiest/status'))).json();
+  assert.deepEqual(await status('t'), { ready: true });
+  assert.match((await status('other-account')).error, /can't see o\/r/);
+  assert.match((await status('read-only')).error, /not write/);
   assert.equal((await post({ 'content-type': 'text/plain', 'x-user': 'writer' }, edit)).status, 415);
   assert.equal((await post({ 'content-type': 'application/json' }, edit)).status, 401);
 
@@ -116,10 +123,16 @@ test('zero-config: env defaults and the COPYIEST_SECRET key check', async () => 
   assert.equal(cfg.authorize({ headers: { 'x-copyiest-key': secret.slice(1) + 'x' } }), false);
   assert.throws(() => resolveOptions({}, {}), /missing repo .*token .*authorize/);
   assert.throws(() => resolveOptions({}, { ...env, COPYIEST_SECRET: 'short' }), /16 characters/);
-  // Workers-style env as the 2nd argument; misconfig is a readable 500, not a crash
+  // Workers-style env as the 2nd argument
   const handler = copyiestFetch();
   assert.equal((await handler(new Request('http://app/copyiest/client.js'), env)).status, 200);
-  const bad = await handler(new Request('http://app/copyiest/client.js'), {});
+  // Misconfigured: the editor still loads and /status says why; only publish is refused
+  assert.equal((await handler(new Request('http://app/copyiest/client.js'), {})).status, 200);
+  const status = await (await handler(new Request('http://app/copyiest/status'), {})).json();
+  assert.equal(status.ready, false);
+  assert.match(status.error, /missing repo/);
+  const post = { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' };
+  const bad = await handler(new Request('http://app/copyiest/publish', post), {});
   assert.equal(bad.status, 500);
   assert.match((await bad.json()).error, /missing repo/);
 });

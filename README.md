@@ -106,6 +106,8 @@ Create a [fine-grained token](https://github.com/settings/personal-access-tokens
 
 It stays on the server and never reaches the browser.
 
+If the token is missing, expired, from the wrong account or read-only, the editor still loads and the toolbar says why publishing is off, before anyone edits. `GET /copyiest/status` returns the same check as `{ready, error}`.
+
 To get merges that wait for CI, turn on **Settings → General → Allow auto-merge** in the repo. Turn on **Automatically delete head branches** too, so merged copy branches clean themselves up.
 
 ## SPAs and React

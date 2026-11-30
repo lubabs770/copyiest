@@ -142,15 +142,22 @@ export function main() {
 padding:8px;border-radius:12px;background:#18181b;color:#fafafa;font:13px/1.4 system-ui,sans-serif;box-shadow:0 8px 30px #0005}
 button,input{font:inherit;border-radius:8px;border:0;padding:6px 10px}button{cursor:pointer;background:#8b5cf6;color:#fff}
 #close{background:transparent;color:#a1a1aa;padding:6px}input{background:#27272a;color:#fafafa;width:110px}
-#msg{flex-basis:100%;white-space:pre-wrap}#msg:empty{display:none}a{color:#c4b5fd}[hidden]{display:none}</style>
+#msg,#warn{flex-basis:100%;white-space:pre-wrap}#msg:empty{display:none}#warn{color:#fbbf24}a{color:#c4b5fd}[hidden]{display:none}</style>
 <div class="bar"><button id="toggle" title="Click text to edit it. Alt-click to follow links while editing."></button><input id="name" placeholder="Your name" hidden><button id="publish" hidden></button>
-<button id="close" title="Turn off copyiest" aria-label="Turn off copyiest">×</button><div id="msg" role="status"></div></div>`;
+<button id="close" title="Turn off copyiest" aria-label="Turn off copyiest">×</button><div id="warn" role="alert" hidden></div><div id="msg" role="status"></div></div>`;
     ui.querySelector('#name').value = store.get('name') || '';
     ui.querySelector('#toggle').onclick = () => setEditing(!editing);
     ui.querySelector('#publish').onclick = publish;
     ui.querySelector('#close').onclick = stop;
     for (const [target, type, fn] of listeners) target.addEventListener(type, fn, true);
     render('');
+    // Warn up front when the server can't publish (e.g. no GitHub token), instead of after the copywriter's work.
+    fetch(base + '/status', { credentials: 'same-origin' }).then((r) => r.json()).then((s) => {
+      if (s.ready !== false || !ui) return;
+      const w = ui.querySelector('#warn');
+      w.textContent = `⚠ Publishing is off: ${s.error}`;
+      w.hidden = false;
+    }).catch(() => {}); // older server without /status: say nothing
   }
 
   function stop() {

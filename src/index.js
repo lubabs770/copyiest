@@ -265,18 +265,45 @@ function validate(body) {
   return { edits: clean, author: author || undefined };
 }
 
+// Can this token write to the repo? Catches the wrong-account token before a copywriter does any work.
+// ponytail: cached per repo+token for a minute so toolbar loads can't burn the GitHub rate limit; no eviction, keys are few.
+const repoChecks = new Map();
+async function repoProblem({ repo, token }) {
+  const key = `${repo}\n${token}`;
+  const hit = repoChecks.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit.error;
+  let error = null;
+  try {
+    const r = await gh(token, 'GET', `/repos/${repo}`);
+    if (r.permissions && !r.permissions.push) error = `the GitHub token can read ${repo} but not write to it`;
+  } catch (e) {
+    const status = Number(/failed: (\d+)/.exec(e.message)?.[1]);
+    error = status === 401 ? 'the GitHub token is invalid or expired'
+      : status === 404 || status === 403 ? `the GitHub token can't see ${repo} (wrong account, or the repo isn't granted to the token)`
+      : null; // GitHub down or rate-limited: don't cry wolf, publish will report it
+  }
+  repoChecks.set(key, { at: Date.now(), error });
+  return error;
+}
+
 // Framework-neutral core: returns {status, type, body} or null when the path isn't ours.
 async function route(opts, { method, pathname, contentType, readJson, req }) {
   const path = (opts.path ?? '/copyiest').replace(/\/$/, '');
   if (pathname === `${path}/client.js` && method === 'GET') {
     return { status: 200, type: 'text/javascript; charset=utf-8', body: CLIENT_JS };
   }
-  if (pathname !== `${path}/publish`) return null;
   const json = (status, data) => ({ status, type: 'application/json', body: JSON.stringify(data) });
+  // Lets the toolbar warn that publishing can't work, before anyone types. Names the missing setting, never a value.
+  if (pathname === `${path}/status` && method === 'GET') {
+    const error = opts.problem ?? (await repoProblem(opts));
+    return json(200, error ? { ready: false, error } : { ready: true });
+  }
+  if (pathname !== `${path}/publish`) return null;
   try {
     if (method !== 'POST') return json(405, { error: 'POST only' });
     // Requiring JSON forces a CORS preflight, which blocks cross-site form posts (CSRF).
     if (!/^application\/json\b/i.test(contentType ?? '')) return json(415, { error: 'send application/json' });
+    if (opts.problem) return json(500, { error: opts.problem });
     if (!(await opts.authorize(req))) return json(401, { error: 'not allowed to edit copy' });
     const { edits, author } = validate(await readJson());
     return json(200, await publish({ ...opts, edits, author }));
@@ -349,13 +376,16 @@ export function copyiest(opts) {
  * `env` (Workers bindings) fills in options the same way process.env does on Node.
  */
 export function copyiestFetch(opts = {}) {
+  let warned = false;
   return async function copyiestHandler(request, env) {
     let config;
     try {
       config = resolveOptions(opts, { ...globalThis.process?.env, ...(env && typeof env === 'object' ? env : {}) });
     } catch (e) {
-      console.error('[copyiest]', e.message);
-      return new Response(JSON.stringify({ error: e.message }), { status: 500, headers: { 'content-type': 'application/json' } });
+      // Misconfigured: still serve the editor and /status (the toolbar shows the problem), refuse only publish.
+      if (!warned) console.error('[copyiest]', e.message);
+      warned = true;
+      config = { ...opts, problem: e.message };
     }
     const out = await route(config, {
       method: request.method,

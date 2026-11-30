@@ -8,12 +8,16 @@
       "types": "./index.d.ts",
       "default": "./src/index.js"
     },
-    "./client": "./src/client.js"
+    "./client": {
+      "types": "./client.d.ts",
+      "default": "./src/client.js"
+    }
   },
   "types": "./index.d.ts",
   "files": [
     "src",
-    "index.d.ts"
+    "index.d.ts",
+    "client.d.ts"
   ],
   "engines": {
     "node": ">=18"
